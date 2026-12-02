@@ -4,8 +4,8 @@ from collections import defaultdict,deque
 import websocket
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
-app=FastAPI(title="HEYUE V4")
-SYMBOLS=("BTC ETH SOL BNB XRP DOGE ADA AVAX LINK SUI HYPE PYTH DOT LTC BCH UNI AAVE NEAR APT ARB OP FIL ATOM ETC TRX XLM INJ WIF 1000PEPE 1000SHIB SEI TIA TON ZEC ENA FET RENDER WLD ICP").split()
+app=FastAPI(title="HEYUE V4.1")
+SYMBOLS=("BTC ETH SOL BNB XRP DOGE ADA AVAX LINK SUI HYPE PYTH DOT LTC BCH UNI AAVE NEAR APT ARB OP FIL ATOM ETC TRX XLM INJ WIF 1000PEPE 1000SHIB SEI TIA TON ZEC ENA FET RENDER WLD ICP LDO CRV COMP SNX SUSHI DYDX GMX RUNE GALA SAND MANA AXS APE CHZ ENS JUP JTO 1000BONK 1000FLOKI NOT PEOPLE WOO STX IMX MINA CELO ZIL ZRX BAT KAVA IOTA LPT MASK ANKR C98 ONE ROSE QTUM SKL ACH API3 BAND AR AUDIO BLUR MAGIC GMT RSR HBAR ALGO VET XTZ NEO DASH KSM EGLD THETA CFX BOME ORDI SATS").split()
 SYMBOLS=[s+"USDT" for s in SYMBOLS]
 lock=threading.RLock()
 bars=defaultdict(dict)
@@ -99,7 +99,7 @@ def analyze(s,now):
     return True,{"symbol":s,"side":"LONG","entry":entry,"take_profit":target,"stop_loss":stop,"reward_risk":round(rr,2),"buy_share":round(b3/(b3+s3),3),"data_time":stamp(t),"score":round(rr*min(2,(b1+s1)/max(1,(oldb+olds)/5)),3)}
 @app.get("/health")
 def health():
-    with lock:return {"version":"4.0","streams":dict(states),"closed_minutes":{s:len(bars[s]) for s in SYMBOLS},"scope":len(SYMBOLS),"rest_requests":0}
+    with lock:return {"version":"4.1","streams":dict(states),"closed_minutes":{s:len(bars[s]) for s in SYMBOLS},"scope":len(SYMBOLS),"rest_requests":0,"watchlist":SYMBOLS}
 @app.get("/scan")
 def scan():
     now=int(time.time()*1000)
@@ -110,7 +110,7 @@ def scan():
         ok,result=analyze(s,now)
         ready+=int(ok)
         if result:valid.append(result)
-    return {"status":"warming_up" if not ready else "partial" if ready<len(SYMBOLS) else "ok","ready":ready,"planned":len(SYMBOLS),"best":max(valid,key=lambda x:x["score"],default=None),"scan_time":stamp(now),"scope":"fixed watchlist; best among ready symbols; unvalidated heuristic; no automatic orders"}
+    return {"status":"warming_up" if not ready else "partial" if ready<len(SYMBOLS) else "ok","ready":ready,"planned":len(SYMBOLS),"version":"4.1","best":max(valid,key=lambda x:x["score"],default=None),"scan_time":stamp(now),"scope":"fixed watchlist; best among ready symbols; unvalidated heuristic; no automatic orders"}
 @app.get("/",response_class=HTMLResponse)
 def home():
-    return """<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>HEYUE V4</title><style>body{font:16px system-ui;max-width:560px;margin:40px auto;padding:16px}button{padding:12px;font:inherit}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eee;padding:16px}</style><h1>HEYUE V4 超短线筛选</h1><p>纯实时行情 · 至少15根完整分钟K线 · 不自动交易</p><button onclick="load()">刷新筛选</button> <a href="/health">连接状态</a><pre id="out">正在读取</pre><script>async function load(){try{let r=await fetch('/scan',{cache:'no-store'});let d=await r.json();document.getElementById('out').textContent=JSON.stringify(d,null,2)}catch(e){document.getElementById('out').textContent=String(e)}}load();setInterval(load,30000)</script></html>"""
+    return """<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>HEYUE V4.1</title><style>body{font:16px system-ui;max-width:560px;margin:40px auto;padding:16px}button{padding:12px;font:inherit}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eee;padding:16px}</style><h1>HEYUE V4.1 超短线筛选</h1><p>纯实时行情 · 至少15根完整分钟K线 · 不自动交易</p><button onclick="load()">刷新筛选</button> <a href="/health">连接状态</a><pre id="out">正在读取</pre><script>async function load(){try{let r=await fetch('/scan',{cache:'no-store'});let d=await r.json();document.getElementById('out').textContent=JSON.stringify(d,null,2)}catch(e){document.getElementById('out').textContent=String(e)}}load();setInterval(load,30000)</script></html>"""

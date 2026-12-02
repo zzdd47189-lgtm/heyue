@@ -1,3 +1,4 @@
 fastapi
 uvicorn
 requests
+websocket-client>=1.8,<2

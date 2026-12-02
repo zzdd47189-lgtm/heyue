@@ -1,4 +1,6 @@
-import os,time,threading
+import os,time,threading,json
+from collections import defaultdict
+import websocket
 from email.utils import parsedate_to_datetime
 from datetime import datetime,timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -9,9 +11,9 @@ BASE=os.getenv("BINANCE_BASE","https://fapi.binance.com")
 http_lock=threading.Lock()
 scan_lock=threading.Lock()
 cache={}
-blocked_until=0
+blocked_until=max(0,float(os.getenv("BINANCE_REST_RESUME_AT","1796445530.755")))
 last_request=0
-block_reason=""
+block_reason="Exchange-reported REST cooldown; no REST requests before expiry"
 last_scan=None
 last_scan_at=0
 def get(path,**params):
@@ -49,8 +51,89 @@ def get(path,**params):
         if len(cache)>3000: cache.clear()
         cache[key]=(time.time(),data)
         return data
+# Public push stream: no authenticated access or order operations.
+market_lock=threading.RLock()
+books=defaultdict(dict)
+quotes={}
+funding_rates={}
+watchlist=[]
+ws_state={"connected":False,"last_event":0,"error":None}
+# Fixed fallback universe; replaced by exchange-ranked symbols after REST recovery.
+fallback="BTC ETH SOL BNB XRP DOGE ADA AVAX LINK SUI HYPE PYTH DOT LTC BCH UNI AAVE NEAR APT ARB OP FIL ATOM ETC TRX XLM INJ WIF PEPE 1000PEPE 1000SHIB SEI TIA TON ZEC ENA FET RENDER WLD ICP".split()
+watchlist=[s+"USDT" for s in fallback if s!="PEPE"]
+def on_open(sock):
+    ws_state.update(connected=True,error=None)
+    with market_lock: symbols=list(watchlist)
+    streams=[s.lower()+"@kline_"+i for s in symbols for i in ("4h","1h","15m","5m")]
+    streams += [s.lower()+"@markPrice@1s" for s in symbols]
+    sock.send(json.dumps({"method":"SUBSCRIBE","params":streams,"id":1}))
+def on_message(sock,message):
+    try:
+        d=json.loads(message)
+        d=d.get("data",d)
+        if d.get("e")=="kline":
+            k=d["k"]; s=d["s"]; interval=k["i"]; event=int(d["E"])
+            with market_lock:
+                if event>=quotes.get(s,(0,0))[1]: quotes[s]=(float(k["c"]),event)
+                if k["x"]:
+                    row=[float(k[x]) for x in ("o","h","l","c","q","Q")]+[int(k["T"])]
+                    b=books[(s,interval)]; b[row[6]]=row
+                    for old in sorted(b)[:-120]: del b[old]
+                ws_state["last_event"]=time.time()
+        elif d.get("e")=="markPriceUpdate":
+            with market_lock: funding_rates[d["s"]]=(float(d["r"]),int(d["E"]))
+        elif "code" in d: ws_state["error"]=str(d)[:200]
+    except Exception as e: ws_state["error"]=str(e)[:200]
+def ws_loop():
+    delay=5
+    while True:
+        try:
+            sock=websocket.WebSocketApp("wss://fstream.binance.com/market/ws",on_open=on_open,on_message=on_message,on_error=lambda w,e:ws_state.update(error=str(e)[:200]),on_close=lambda *a:ws_state.update(connected=False))
+            sock.run_forever(ping_interval=60,ping_timeout=15)
+        except Exception as e: ws_state["error"]=str(e)[:200]
+        ws_state["connected"]=False
+        time.sleep(delay); delay=min(120,delay*2)
+def bootstrap_loop():
+    # Seed once cooldown expires; gap repair from REST only with cooldown respected.
+    while True:
+        if time.time()<blocked_until:
+            time.sleep(min(60,max(1,blocked_until-time.time()))); continue
+        try:
+            for s in list(watchlist):
+                for interval in ("4h","1h","15m","5m"):
+                    if time.time()<blocked_until: break
+                    try: candles(s,interval); continue
+                    except RuntimeError: pass
+                    rows=get("/fapi/v1/klines",symbol=s,interval=interval,limit=120)
+                    with market_lock:
+                        b=books[(s,interval)]
+                        for x in rows:
+                            if int(x[6])<time.time()*1000:
+                                row=[float(x[i]) for i in (1,2,3,4,7,10)]+[int(x[6])]
+                                b.setdefault(row[6],row)
+                        for old in sorted(b)[:-120]: del b[old]
+                if time.time()<blocked_until: break
+        except Exception as e: ws_state["seed_error"]=str(e)[:300]
+        time.sleep(300)
+@app.on_event("startup")
+def start_collectors():
+    threading.Thread(target=ws_loop,daemon=True).start()
+    threading.Thread(target=bootstrap_loop,daemon=True).start()
 def candles(s,interval):
-    return [[float(x[i]) for i in (1,2,3,4,7,10)]+[int(x[6])] for x in get("/fapi/v1/klines",symbol=s,interval=interval,limit=120) if int(x[6])<time.time()*1000]
+    ms={"4h":14400000,"1h":3600000,"15m":900000,"5m":300000}[interval]
+    with market_lock: rows=sorted(books[(s,interval)].values(),key=lambda x:x[6])
+    rows=rows[-120:]
+    if len(rows)<60 or time.time()*1000-rows[-1][6]>ms+90000 or any(y[6]-x[6]!=ms for x,y in zip(rows,rows[1:])):
+        raise RuntimeError("warming up or missing contiguous candles")
+    return rows
+def live_quote(s):
+    with market_lock: p,t=quotes.get(s,(0,0))
+    if time.time()*1000-t>15000: raise RuntimeError("stale live quote")
+    return p,t
+def live_funding(s):
+    with market_lock: f,t=funding_rates.get(s,(0,0))
+    if time.time()*1000-t>15000: raise RuntimeError("stale funding stream")
+    return f
 def ema(a,n):
     v=a[0]
     for x in a[1:]: v+=2/(n+1)*(x-v)
@@ -81,41 +164,34 @@ def scan(t):
                 if min(x[2] for x in after[:-1])>neck*1.003: continue
                 if not c[-1][3]>c[-2][1] or c[-1][4]<=sum(x[4] for x in c[-6:-1])/5: continue
                 if sum(x[5] for x in c[-3:])<=.53*sum(x[4] for x in c[-3:]): continue
-                p=float(get("/fapi/v1/ticker/price",symbol=s)["price"])
+                p,quote_time=live_quote(s)
                 if not neck<p<neck+height*.35: continue
                 stop=min(x[2] for x in after)*.998; target=neck+height
                 if stop>=p or (target-p-p*.002)/(p-stop+p*.002)<2: continue
-                funding=float(get("/fapi/v1/premiumIndex",symbol=s)["lastFundingRate"])
+                funding=live_funding(s)
                 if funding>.0005: continue
-                return dict(symbol=s,entry=p,take_profit=target,stop_loss=stop,reward_risk=round((target-p-p*.002)/(p-stop+p*.002),2),data_time=datetime.now(timezone.utc).isoformat(),candle_close_time=datetime.fromtimestamp(c[-1][6]/1000,timezone.utc).isoformat())
+                return dict(symbol=s,entry=p,take_profit=target,stop_loss=stop,reward_risk=round((target-p-p*.002)/(p-stop+p*.002),2),data_time=datetime.fromtimestamp(quote_time/1000,timezone.utc).isoformat(),candle_close_time=datetime.fromtimestamp(c[-1][6]/1000,timezone.utc).isoformat())
     except Exception as e: return {"error":s,"detail":str(e)}
 @app.get("/")
 def home(): return {"service":"double bottom scanner","scan":"/scan","health":"/health"}
 @app.get("/health")
 def health():
-    try: return {"upstream":get("/fapi/v1/time")}
-    except Exception as e: return {"error":str(e)}
+    with market_lock:
+        counts={s:{i:len(books[(s,i)]) for i in ("4h","1h","15m","5m")} for s in watchlist}
+    return {"websocket":dict(ws_state),"rest_retry_at":datetime.fromtimestamp(blocked_until,timezone.utc).isoformat(),"candles":counts,"scope":"fixed watchlist, not full market"}
 @app.get("/scan")
 def run():
-    global last_scan,last_scan_at
-    if time.time()<blocked_until:
-        return {"status":"rate_limited","best":None,"retry_at":datetime.fromtimestamp(blocked_until,timezone.utc).isoformat(),"error":block_reason}
-    if not scan_lock.acquire(blocking=False):
-        return {"status":"scan_in_progress","best":None}
+    if not scan_lock.acquire(blocking=False): return {"status":"scan_in_progress","best":None}
     try:
-        if last_scan is not None and time.time()-last_scan_at<60: return last_scan
-        last_scan=run_scan()
-        last_scan_at=time.time()
-        return last_scan
-    finally: scan_lock.release()
-def run_scan():
-    try:
-        symbols={x["symbol"] for x in get("/fapi/v1/exchangeInfo")["symbols"] if x["contractType"]=="PERPETUAL" and x["quoteAsset"]=="USDT" and x["status"]=="TRADING"}
-        ticks=sorted([x for x in get("/fapi/v1/ticker/24hr") if x["symbol"] in symbols],key=lambda x:float(x["quoteVolume"]),reverse=True)[:40]
-        results=[]
-        for t in ticks:
-            if time.time()<blocked_until: break
-            results.append(scan(t))
+        if not ws_state["connected"] or time.time()-ws_state["last_event"]>15: return {"status":"stream_unavailable","best":None,"detail":ws_state["error"]}
+        results=[]; ready=0
+        for s in list(watchlist):
+            try:
+                for i in ("4h","1h","15m","5m"): candles(s,i)
+                live_quote(s); live_funding(s)
+            except RuntimeError: continue
+            ready+=1
+            results.append(scan({"symbol":s}))
         valid=[x for x in results if x and "symbol" in x]; errors=[x for x in results if x and "error" in x]
-        return {"status":"rate_limited" if time.time()<blocked_until else "partial" if errors else "ok","scanned":len(results),"planned":len(ticks),"errors":errors,"best":max(valid,key=lambda x:x["reward_risk"],default=None) if not errors and len(results)==len(ticks) else None,"scan_time":datetime.now(timezone.utc).isoformat(),"scope":"top 40 by quote volume; heuristic, not backtested"}
-    except Exception as e: return {"status":"rate_limited" if time.time()<blocked_until else "unavailable","error":str(e),"best":None,"retry_at":datetime.fromtimestamp(blocked_until,timezone.utc).isoformat() if time.time()<blocked_until else None}
+        return {"status":"warming_up" if not ready else "partial" if ready<len(watchlist) or errors else "ok","ready":ready,"planned":len(watchlist),"best":max(valid,key=lambda x:x["reward_risk"],default=None) if ready==len(watchlist) and not errors else None,"scan_time":datetime.now(timezone.utc).isoformat(),"rest_retry_at":datetime.fromtimestamp(blocked_until,timezone.utc).isoformat(),"scope":"fixed watchlist; heuristic, not backtested"}
+    finally: scan_lock.release()

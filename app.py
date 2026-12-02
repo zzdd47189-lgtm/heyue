@@ -1,4 +1,6 @@
-import os,time,threading,json
+import os,time,threading,json,io,zipfile,csv,sqlite3
+from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 import websocket
 from email.utils import parsedate_to_datetime
@@ -61,6 +63,51 @@ ws_state={"connected":False,"last_event":0,"error":None}
 # Fixed fallback universe; replaced by exchange-ranked symbols after REST recovery.
 fallback="BTC ETH SOL BNB XRP DOGE ADA AVAX LINK SUI HYPE PYTH DOT LTC BCH UNI AAVE NEAR APT ARB OP FIL ATOM ETC TRX XLM INJ WIF PEPE 1000PEPE 1000SHIB SEI TIA TON ZEC ENA FET RENDER WLD ICP".split()
 watchlist=[s+"USDT" for s in fallback if s!="PEPE"]
+# Official public archive is a separate historical-data service.
+archive_state={"loaded":0,"errors":0,"complete":False}
+db_lock=threading.Lock()
+DB=os.getenv("CANDLE_DB","/tmp/heyue-candles.sqlite")
+def db_init():
+    with sqlite3.connect(DB) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS candles(s TEXT,i TEXT,t INTEGER,row TEXT,PRIMARY KEY(s,i,t))")
+        for s,i,t,row in conn.execute("SELECT s,i,t,row FROM candles WHERE t>?",(int((time.time()-30*86400)*1000),)):
+            books[(s,i)][t]=json.loads(row)
+def save_rows(s,i,rows):
+    if not rows:return
+    with market_lock:
+        b=books[(s,i)]
+        for row in rows:b.setdefault(row[6],row)
+        for old in sorted(b)[:-120]:del b[old]
+    with db_lock,sqlite3.connect(DB) as conn:
+        conn.executemany("INSERT OR IGNORE INTO candles VALUES(?,?,?,?)",[(s,i,r[6],json.dumps(r)) for r in rows])
+        conn.execute("DELETE FROM candles WHERE t<?",(int((time.time()-30*86400)*1000),))
+def archive_seed(s,i):
+    # Daily archive for the previous 22 days; never substitute spot prices.
+    days={"4h":22,"1h":7,"15m":3,"5m":2}[i]
+    rows=[]
+    today=datetime.now(timezone.utc).date()
+    for n in range(days,0,-1):
+        date=(today-timedelta(days=n)).isoformat()
+        url=f"https://data.binance.vision/data/futures/um/daily/klines/{s}/{i}/{s}-{i}-{date}.zip"
+        try:
+            r=requests.get(url,timeout=12)
+            if r.status_code==404:continue
+            r.raise_for_status()
+            with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+                with z.open(z.namelist()[0]) as raw:
+                    for x in csv.reader(io.TextIOWrapper(raw)):
+                        try:
+                            t=int(x[6])
+                            if t<time.time()*1000:rows.append([float(x[j]) for j in (1,2,3,4,7,10)]+[t])
+                        except (ValueError,IndexError):continue
+        except Exception:archive_state["errors"]+=1
+    save_rows(s,i,sorted(rows,key=lambda x:x[6])[-120:])
+    archive_state["loaded"]+=1
+def archive_loop():
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda x:archive_seed(*x),[(s,i) for s in watchlist for i in ("4h","1h","15m","5m")]))
+    archive_state["complete"]=True
+
 def on_open(sock):
     ws_state.update(connected=True,error=None)
     with market_lock: symbols=list(watchlist)
@@ -80,6 +127,7 @@ def on_message(sock,message):
                     b=books[(s,interval)]; b[row[6]]=row
                     for old in sorted(b)[:-120]: del b[old]
                 ws_state["last_event"]=time.time()
+            if k["x"]: save_rows(s,interval,[row])
         elif d.get("e")=="markPriceUpdate":
             with market_lock: funding_rates[d["s"]]=(float(d["r"]),int(d["E"]))
         elif "code" in d: ws_state["error"]=str(d)[:200]
@@ -117,12 +165,18 @@ def bootstrap_loop():
         time.sleep(300)
 @app.on_event("startup")
 def start_collectors():
+    db_init()
+    threading.Thread(target=archive_loop,daemon=True).start()
     threading.Thread(target=ws_loop,daemon=True).start()
     threading.Thread(target=bootstrap_loop,daemon=True).start()
 def candles(s,interval):
     ms={"4h":14400000,"1h":3600000,"15m":900000,"5m":300000}[interval]
     with market_lock: rows=sorted(books[(s,interval)].values(),key=lambda x:x[6])
     rows=rows[-120:]
+    # Keep the latest contiguous suffix, ignoring older archive gaps.
+    for j in range(len(rows)-1,0,-1):
+        if rows[j][6]-rows[j-1][6]!=ms:
+            rows=rows[j:];break
     if len(rows)<60 or time.time()*1000-rows[-1][6]>ms+90000 or any(y[6]-x[6]!=ms for x,y in zip(rows,rows[1:])):
         raise RuntimeError("warming up or missing contiguous candles")
     return rows
@@ -178,7 +232,7 @@ def home(): return {"service":"double bottom scanner","scan":"/scan","health":"/
 def health():
     with market_lock:
         counts={s:{i:len(books[(s,i)]) for i in ("4h","1h","15m","5m")} for s in watchlist}
-    return {"websocket":dict(ws_state),"rest_retry_at":datetime.fromtimestamp(blocked_until,timezone.utc).isoformat(),"candles":counts,"scope":"fixed watchlist, not full market"}
+    return {"websocket":dict(ws_state),"archive":dict(archive_state),"rest_retry_at":datetime.fromtimestamp(blocked_until,timezone.utc).isoformat(),"candles":counts,"scope":"fixed watchlist, not full market"}
 @app.get("/scan")
 def run():
     if not scan_lock.acquire(blocking=False): return {"status":"scan_in_progress","best":None}
@@ -193,5 +247,5 @@ def run():
             ready+=1
             results.append(scan({"symbol":s}))
         valid=[x for x in results if x and "symbol" in x]; errors=[x for x in results if x and "error" in x]
-        return {"status":"warming_up" if not ready else "partial" if ready<len(watchlist) or errors else "ok","ready":ready,"planned":len(watchlist),"best":max(valid,key=lambda x:x["reward_risk"],default=None) if ready==len(watchlist) and not errors else None,"scan_time":datetime.now(timezone.utc).isoformat(),"rest_retry_at":datetime.fromtimestamp(blocked_until,timezone.utc).isoformat(),"scope":"fixed watchlist; heuristic, not backtested"}
+        return {"status":"warming_up" if not ready else "partial" if ready<len(watchlist) or errors else "ok","ready":ready,"planned":len(watchlist),"best":max(valid,key=lambda x:x["reward_risk"],default=None) if ready and not errors else None,"scan_time":datetime.now(timezone.utc).isoformat(),"rest_retry_at":datetime.fromtimestamp(blocked_until,timezone.utc).isoformat(),"scope":"fixed watchlist; best among ready symbols only; heuristic, not backtested"}
     finally: scan_lock.release()

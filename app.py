@@ -1,14 +1,54 @@
-import os,time
+import os,time,threading
+from email.utils import parsedate_to_datetime
 from datetime import datetime,timezone
 from concurrent.futures import ThreadPoolExecutor
 import requests
 from fastapi import FastAPI
 app=FastAPI()
 BASE=os.getenv("BINANCE_BASE","https://fapi.binance.com")
+http_lock=threading.Lock()
+scan_lock=threading.Lock()
+cache={}
+blocked_until=0
+last_request=0
+block_reason=""
+last_scan=None
+last_scan_at=0
 def get(path,**params):
-    r=requests.get(BASE+path,params=params,timeout=8)
-    r.raise_for_status()
-    return r.json()
+    global blocked_until,last_request,block_reason
+    key=(path,tuple(sorted(params.items())))
+    ttl=3600 if path.endswith("exchangeInfo") else 60 if path.endswith("24hr") else 20 if path.endswith("klines") else 5
+    with http_lock:
+        now=time.time()
+        if now<blocked_until:
+            raise RuntimeError(f"Binance cooldown until {datetime.fromtimestamp(blocked_until,timezone.utc).isoformat()}: {block_reason}")
+        if key in cache and now-cache[key][0]<ttl: return cache[key][1]
+        time.sleep(max(0,.35-(now-last_request)))
+        try:
+            r=requests.get(BASE+path,params=params,timeout=8)
+        finally:
+            last_request=time.time()
+        if r.status_code in (418,429):
+            delay=86400 if r.status_code==418 else 120
+            header=r.headers.get("Retry-After")
+            if header:
+                try: delay=max(1,float(header))
+                except ValueError:
+                    try: delay=max(1,parsedate_to_datetime(header).timestamp()-time.time())
+                    except Exception: pass
+            try:
+                import re
+                m=re.search(r"banned until (\d{13})",r.text)
+                if m: delay=max(delay,int(m.group(1))/1000-time.time())
+            except Exception: pass
+            blocked_until=time.time()+delay
+            block_reason=f"HTTP {r.status_code}: {r.text[:300]}"
+            raise RuntimeError(block_reason)
+        r.raise_for_status()
+        data=r.json()
+        if len(cache)>3000: cache.clear()
+        cache[key]=(time.time(),data)
+        return data
 def candles(s,interval):
     return [[float(x[i]) for i in (1,2,3,4,7,10)]+[int(x[6])] for x in get("/fapi/v1/klines",symbol=s,interval=interval,limit=120) if int(x[6])<time.time()*1000]
 def ema(a,n):
@@ -57,10 +97,25 @@ def health():
     except Exception as e: return {"error":str(e)}
 @app.get("/scan")
 def run():
+    global last_scan,last_scan_at
+    if time.time()<blocked_until:
+        return {"status":"rate_limited","best":None,"retry_at":datetime.fromtimestamp(blocked_until,timezone.utc).isoformat(),"error":block_reason}
+    if not scan_lock.acquire(blocking=False):
+        return {"status":"scan_in_progress","best":None}
+    try:
+        if last_scan is not None and time.time()-last_scan_at<60: return last_scan
+        last_scan=run_scan()
+        last_scan_at=time.time()
+        return last_scan
+    finally: scan_lock.release()
+def run_scan():
     try:
         symbols={x["symbol"] for x in get("/fapi/v1/exchangeInfo")["symbols"] if x["contractType"]=="PERPETUAL" and x["quoteAsset"]=="USDT" and x["status"]=="TRADING"}
         ticks=sorted([x for x in get("/fapi/v1/ticker/24hr") if x["symbol"] in symbols],key=lambda x:float(x["quoteVolume"]),reverse=True)[:40]
-        with ThreadPoolExecutor(max_workers=6) as pool: results=list(pool.map(scan,ticks))
+        results=[]
+        for t in ticks:
+            if time.time()<blocked_until: break
+            results.append(scan(t))
         valid=[x for x in results if x and "symbol" in x]; errors=[x for x in results if x and "error" in x]
-        return {"status":"partial" if errors else "ok","scanned":len(ticks),"errors":errors,"best":max(valid,key=lambda x:x["reward_risk"],default=None),"scan_time":datetime.now(timezone.utc).isoformat(),"scope":"top 40 by quote volume; heuristic, not backtested"}
-    except Exception as e: return {"status":"unavailable","error":str(e),"best":None}
+        return {"status":"rate_limited" if time.time()<blocked_until else "partial" if errors else "ok","scanned":len(results),"planned":len(ticks),"errors":errors,"best":max(valid,key=lambda x:x["reward_risk"],default=None) if not errors and len(results)==len(ticks) else None,"scan_time":datetime.now(timezone.utc).isoformat(),"scope":"top 40 by quote volume; heuristic, not backtested"}
+    except Exception as e: return {"status":"rate_limited" if time.time()<blocked_until else "unavailable","error":str(e),"best":None,"retry_at":datetime.fromtimestamp(blocked_until,timezone.utc).isoformat() if time.time()<blocked_until else None}

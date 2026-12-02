@@ -4,7 +4,7 @@ from collections import defaultdict,deque
 import websocket
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
-app=FastAPI(title="HEYUE V4.1")
+app=FastAPI(title="HEYUE V4.2")
 SYMBOLS=("BTC ETH SOL BNB XRP DOGE ADA AVAX LINK SUI HYPE PYTH DOT LTC BCH UNI AAVE NEAR APT ARB OP FIL ATOM ETC TRX XLM INJ WIF 1000PEPE 1000SHIB SEI TIA TON ZEC ENA FET RENDER WLD ICP LDO CRV COMP SNX SUSHI DYDX GMX RUNE GALA SAND MANA AXS APE CHZ ENS JUP JTO 1000BONK 1000FLOKI NOT PEOPLE WOO STX IMX MINA CELO ZIL ZRX BAT KAVA IOTA LPT MASK ANKR C98 ONE ROSE QTUM SKL ACH API3 BAND AR AUDIO BLUR MAGIC GMT RSR HBAR ALGO VET XTZ NEO DASH KSM EGLD THETA CFX BOME ORDI SATS").split()
 SYMBOLS=[s+"USDT" for s in SYMBOLS]
 lock=threading.RLock()
@@ -71,35 +71,46 @@ def analyze(s,now):
     if len(keys)<15 or any(b-a!=60000 for a,b in zip(keys,keys[1:])) or now-keys[-1]>130000 or now-t>10000 or now-ft>15000 or not dep or now-dep[4]>5000:return False,None
     bid,ask,bv,av,_=dep
     if not 0<bid<=ask or min(bv,av)<=0:return False,None
-    if (ask-bid)/ask>.001 or bv/(bv+av)<.53 or f>.0005:return True,None
+    if (ask-bid)/ask>.001:return True,[]
     end=now//10000*10000
     def totals(a,b):
         v=[trades.get(k,[0,0]) for k in range(end-b*1000,end-a*1000,10000)]
         return sum(x[0] for x in v),sum(x[1] for x in v)
     b3,s3=totals(0,180);b1,s1=totals(0,60);oldb,olds=totals(60,360)
-    if b3+s3<10000 or b3/(b3+s3)<.60 or b1+s1<1.5*(oldb+olds)/5:return True,None
+    if b3+s3<10000 or b1+s1<1.5*(oldb+olds)/5:return True,[]
     chunks=[totals(x,x+60) for x in (0,60,120,180,240)]
-    if any(a<=b for a,b in chunks[:3]) or sum(a-b for a,b in chunks)<=0:return True,None
-    if not r[-1][3]>r[-4][3] or not .0005<(p/r[-4][3]-1)<.012:return True,None
-    if r[-1][3]<r[-1][0] or p<r[-1][3]*.998:return True,None
-    # Short resistance breakout plus higher-low support; only completed minute bars.
-    resistance=max(x[1] for x in r[-9:-2]);support=min(x[2] for x in r[-3:])
-    if min(x[2] for x in r[-6:-3])<min(x[2] for x in r[-12:-6]):return True,None
-    if not resistance<p<=resistance*1.004:return True,None
-    entry=ask
-    stop=support*.999
-    risk=entry-stop
-    if not .002<risk/entry<.012:return True,None
-    # Target bounded by observed range extension, not an invented prediction.
-    height=resistance-min(x[2] for x in r[-12:-2])
-    target=resistance+height
-    fee=entry*.002
-    rr=(target-entry-fee)/(risk+fee)
-    if rr<2:return True,None
-    return True,{"symbol":s,"side":"LONG","entry":entry,"take_profit":target,"stop_loss":stop,"reward_risk":round(rr,2),"buy_share":round(b3/(b3+s3),3),"data_time":stamp(t),"score":round(rr*min(2,(b1+s1)/max(1,(oldb+olds)/5)),3)}
+    results=[]
+    for side in ("LONG","SHORT"):
+        long=side=="LONG"
+        sign=1 if long else -1
+        share=(b3 if long else s3)/(b3+s3)
+        book_share=(bv if long else av)/(bv+av)
+        if share<.60 or book_share<.53 or sign*f>.0005:continue
+        if any(sign*(a-b)<=0 for a,b in chunks[:3]) or sign*sum(a-b for a,b in chunks)<=0:continue
+        if sign*(r[-1][3]-r[-4][3])<=0 or not .0005<sign*(p/r[-4][3]-1)<.012:continue
+        if sign*(r[-1][3]-r[-1][0])<0 or sign*(p/r[-1][3]-1)<-.002:continue
+        if long:
+            level=max(x[1] for x in r[-9:-2])
+            if min(x[2] for x in r[-6:-3])<min(x[2] for x in r[-12:-6]):continue
+            if not level<p<=level*1.004:continue
+            entry=ask;stop=min(x[2] for x in r[-3:])*.999
+            target=level+(level-min(x[2] for x in r[-12:-2]))
+        else:
+            level=min(x[2] for x in r[-9:-2])
+            if max(x[1] for x in r[-6:-3])>max(x[1] for x in r[-12:-6]):continue
+            if not level*.996<=p<level:continue
+            entry=bid;stop=max(x[1] for x in r[-3:])*1.001
+            target=level-(max(x[1] for x in r[-12:-2])-level)
+        risk=sign*(entry-stop)
+        if target<=0 or not .002<risk/entry<.012:continue
+        fee=entry*.002
+        rr=(sign*(target-entry)-fee)/(risk+fee)
+        if rr<2:continue
+        results.append({"symbol":s,"side":side,"entry":entry,"take_profit":target,"stop_loss":stop,"reward_risk":round(rr,2),"directional_trade_share":round(share,3),"data_time":stamp(t),"score":round(rr*min(2,(b1+s1)/max(1,(oldb+olds)/5)),3)})
+    return True,results
 @app.get("/health")
 def health():
-    with lock:return {"version":"4.1","streams":dict(states),"closed_minutes":{s:len(bars[s]) for s in SYMBOLS},"scope":len(SYMBOLS),"rest_requests":0,"watchlist":SYMBOLS}
+    with lock:return {"version":"4.2","streams":dict(states),"closed_minutes":{s:len(bars[s]) for s in SYMBOLS},"scope":len(SYMBOLS),"rest_requests":0,"watchlist":SYMBOLS}
 @app.get("/scan")
 def scan():
     now=int(time.time()*1000)
@@ -109,8 +120,8 @@ def scan():
     for s in SYMBOLS:
         ok,result=analyze(s,now)
         ready+=int(ok)
-        if result:valid.append(result)
-    return {"status":"warming_up" if not ready else "partial" if ready<len(SYMBOLS) else "ok","ready":ready,"planned":len(SYMBOLS),"version":"4.1","best":max(valid,key=lambda x:x["score"],default=None),"scan_time":stamp(now),"scope":"fixed watchlist; best among ready symbols; unvalidated heuristic; no automatic orders"}
+        if result:valid.extend(result)
+    return {"status":"warming_up" if not ready else "partial" if ready<len(SYMBOLS) else "ok","ready":ready,"planned":len(SYMBOLS),"version":"4.2","best":max(valid,key=lambda x:x["score"],default=None),"best_long":max((x for x in valid if x["side"]=="LONG"),key=lambda x:x["score"],default=None),"best_short":max((x for x in valid if x["side"]=="SHORT"),key=lambda x:x["score"],default=None),"scan_time":stamp(now),"scope":"fixed watchlist; best among ready symbols; unvalidated heuristic; no automatic orders"}
 @app.get("/",response_class=HTMLResponse)
 def home():
-    return """<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>HEYUE V4.1</title><style>body{font:16px system-ui;max-width:560px;margin:40px auto;padding:16px}button{padding:12px;font:inherit}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eee;padding:16px}</style><h1>HEYUE V4.1 超短线筛选</h1><p>纯实时行情 · 至少15根完整分钟K线 · 不自动交易</p><button onclick="load()">刷新筛选</button> <a href="/health">连接状态</a><pre id="out">正在读取</pre><script>async function load(){try{let r=await fetch('/scan',{cache:'no-store'});let d=await r.json();document.getElementById('out').textContent=JSON.stringify(d,null,2)}catch(e){document.getElementById('out').textContent=String(e)}}load();setInterval(load,30000)</script></html>"""
+    return """<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>HEYUE V4.2</title><style>body{font:16px system-ui;max-width:560px;margin:40px auto;padding:16px}button{padding:12px;font:inherit}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eee;padding:16px}</style><h1>HEYUE V4.2 超短线筛选</h1><p>多空双向筛选 · 纯实时行情 · 至少15根完整分钟K线 · 不自动交易</p><button onclick="load()">刷新筛选</button> <a href="/health">连接状态</a><pre id="out">正在读取</pre><script>async function load(){try{let r=await fetch('/scan',{cache:'no-store'});let d=await r.json();document.getElementById('out').textContent=JSON.stringify(d,null,2)}catch(e){document.getElementById('out').textContent=String(e)}}load();setInterval(load,30000)</script></html>"""

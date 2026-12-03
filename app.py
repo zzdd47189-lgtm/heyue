@@ -4,7 +4,7 @@ from collections import defaultdict,deque
 import websocket
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
-app=FastAPI(title="HEYUE V4.2.1")
+app=FastAPI(title="HEYUE V4.3")
 SYMBOLS=("BTC ETH SOL BNB XRP DOGE ADA AVAX LINK SUI HYPE PYTH DOT LTC BCH UNI AAVE NEAR APT ARB OP FIL ATOM ETC TRX XLM INJ WIF 1000PEPE 1000SHIB SEI TIA TON ZEC ENA FET RENDER WLD ICP LDO CRV COMP SNX SUSHI DYDX GMX RUNE GALA SAND MANA AXS APE CHZ ENS JUP JTO 1000BONK 1000FLOKI NOT PEOPLE WOO STX IMX MINA CELO ZIL ZRX BAT KAVA IOTA LPT MASK ANKR C98 ONE ROSE QTUM SKL ACH API3 BAND AR AUDIO BLUR MAGIC GMT RSR HBAR ALGO VET XTZ NEO DASH KSM EGLD THETA CFX BOME ORDI SATS").split()
 SYMBOLS=[s+"USDT" for s in SYMBOLS]
 lock=threading.RLock()
@@ -108,20 +108,62 @@ def analyze(s,now):
         if rr<2:continue
         results.append({"symbol":s,"side":side,"entry":entry,"take_profit":target,"stop_loss":stop,"reward_risk":round(rr,2),"directional_trade_share":round(share,3),"data_time":stamp(t),"score":round(rr*min(2,(b1+s1)/max(1,(oldb+olds)/5)),3)})
     return True,results
+def trend_rank(s,now):
+    with lock:
+        keys=sorted(bars[s])[-15:];r=[bars[s][k][:] for k in keys]
+        p,t=quotes.get(s,(0,0));f,ft=funding.get(s,(0,0));dep=depth.get(s)
+    if len(keys)<15 or any(b-a!=60000 for a,b in zip(keys,keys[1:])) or now-keys[-1]>130000 or not 0<=now-t<=10000 or not 0<=now-ft<=15000 or not dep or not 0<=now-dep[4]<=5000:return None
+    bid,ask,bv,av,dt=dep
+    if not 0<bid<=ask or min(bv,av)<=0 or (ask-bid)/ask>.001:return None
+    if min(x[3] for x in r)<=0:return None
+    vol=sum(x[4] for x in r[-3:])
+    if vol<10000:return None
+    buy=sum(x[5] for x in r[-3:])/vol
+    if not 0<=buy<=1:return None
+    ret3=p/r[-3][0]-1;ret10=p/r[-10][0]-1
+    vr=(vol/3)/max(1,sum(x[4] for x in r[-13:-3])/10)
+    side="LONG" if ret3>0 and ret10>0 and buy>.5 else "SHORT" if ret3<0 and ret10<0 and buy<.5 else None
+    if not side:return None
+    sign=1 if side=="LONG" else -1
+    share=buy if sign==1 else 1-buy
+    book=bv/(bv+av) if sign==1 else av/(bv+av)
+    score=35*min(1,abs(ret3)/.008)+25*min(1,abs(ret10)/.02)+25*min(1,(share-.5)/.2)+10*min(1,max(0,vr-1))+5*max(0,min(1,(book-.5)/.2))
+    entry=ask if sign==1 else bid
+    # Observed price structure, conditional only; no forced trade.
+    stop=min(x[2] for x in r[-5:])*.999 if sign==1 else max(x[1] for x in r[-5:])*1.001
+    target=max(x[1] for x in r) if sign==1 else min(x[2] for x in r)
+    risk=sign*(entry-stop);reward=sign*(target-entry);fee=entry*.002
+    rr=(reward-fee)/(risk+fee) if risk>0 else None
+    valid=rr is not None and rr>=2 and target>0 and .002<risk/entry<.012 and sign*f<=.0005
+    # Identify a possible short-horizon W/M using two confirmed local extrema.
+    shape=False
+    vals=[x[2] if sign==1 else -x[1] for x in r]
+    piv=[i for i in range(1,len(r)-1) if vals[i]<vals[i-1] and vals[i]<=vals[i+1]]
+    for j in piv:
+        for i in piv:
+            if not 3<=j-i<=9:continue
+            if abs(vals[i]-vals[j])/entry>.004:continue
+            neck=max((x[1] if sign==1 else -x[2]) for x in r[i+1:j])
+            if (neck-max(vals[i],vals[j]))/entry<.003:continue
+            if sign*p>neck and j<len(r)-2 and all(vals[k]>=min(vals[i],vals[j])*.999 if sign==1 else vals[k]>=min(vals[i],vals[j])-.001*entry for k in range(j+1,len(r))):shape=True
+    return {"symbol":s,"side":side,"status":"watch_only","score":round(score,2),"price":p,"return_3m_pct":round(ret3*100,3),"return_10m_pct":round(ret10*100,3),"directional_trade_share":round(share,3),"volume_ratio":round(vr,2),"possible_double_bottom_or_top":shape,"conditional_entry":entry if valid else None,"conditional_take_profit":target if valid else None,"conditional_stop_loss":stop if valid else None,"conditional_reward_risk":round(rr,2) if valid else None,"data_time":stamp(t)}
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health():
-    with lock:return {"version":"4.2.1","streams":dict(states),"closed_minutes":{s:len(bars[s]) for s in SYMBOLS},"scope":len(SYMBOLS),"rest_requests":0,"watchlist":SYMBOLS}
+    with lock:return {"version":"4.3","streams":dict(states),"closed_minutes":{s:len(bars[s]) for s in SYMBOLS},"scope":len(SYMBOLS),"rest_requests":0,"watchlist":SYMBOLS}
 @app.get("/scan")
 def scan():
     now=int(time.time()*1000)
     with lock:
         if any(not v.get("connected") or now-v.get("last_event",0)>15000 for v in states.values()):return {"status":"stream_unavailable","best":None,"streams":dict(states)}
-    ready=0;valid=[]
+    ready=0;valid=[];ranked=[]
     for s in SYMBOLS:
         ok,result=analyze(s,now)
         ready+=int(ok)
         if result:valid.extend(result)
-    return {"status":"warming_up" if not ready else "partial" if ready<len(SYMBOLS) else "ok","ready":ready,"planned":len(SYMBOLS),"version":"4.2.1","best":max(valid,key=lambda x:x["score"],default=None),"best_long":max((x for x in valid if x["side"]=="LONG"),key=lambda x:x["score"],default=None),"best_short":max((x for x in valid if x["side"]=="SHORT"),key=lambda x:x["score"],default=None),"scan_time":stamp(now),"scope":"fixed watchlist; best among ready symbols; unvalidated heuristic; no automatic orders"}
+        if ok:
+            candidate=trend_rank(s,now)
+            if candidate:ranked.append(candidate)
+    return {"status":"warming_up" if not ready else "partial" if ready<len(SYMBOLS) else "ok","ready":ready,"planned":len(SYMBOLS),"version":"4.3","best":max(valid,key=lambda x:x["score"],default=None),"best_long":max((x for x in valid if x["side"]=="LONG"),key=lambda x:x["score"],default=None),"best_short":max((x for x in valid if x["side"]=="SHORT"),key=lambda x:x["score"],default=None),"top_long":sorted((x for x in ranked if x["side"]=="LONG"),key=lambda x:x["score"],reverse=True)[:3],"top_short":sorted((x for x in ranked if x["side"]=="SHORT"),key=lambda x:x["score"],reverse=True)[:3],"double_bottom_watch":max((x for x in ranked if x["side"]=="LONG" and x["possible_double_bottom_or_top"]),key=lambda x:x["score"],default=None),"scan_time":stamp(now),"scope":"fixed watchlist; best among ready symbols; unvalidated heuristic; no automatic orders"}
 @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 def home():
-    return """<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>HEYUE V4.2.1</title><style>body{font:16px system-ui;max-width:560px;margin:40px auto;padding:16px}button{padding:12px;font:inherit}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eee;padding:16px}</style><h1>HEYUE V4.2.1 超短线筛选</h1><p>多空双向筛选 · 纯实时行情 · 至少15根完整分钟K线 · 不自动交易</p><button onclick="load()">刷新筛选</button> <a href="/health">连接状态</a><pre id="out">正在读取</pre><script>async function load(){try{let r=await fetch('/scan',{cache:'no-store'});let d=await r.json();document.getElementById('out').textContent=JSON.stringify(d,null,2)}catch(e){document.getElementById('out').textContent=String(e)}}load();setInterval(load,30000)</script></html>"""
+    return """<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>HEYUE V4.3</title><style>body{font:16px system-ui;max-width:560px;margin:40px auto;padding:16px}button{padding:12px;font:inherit}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eee;padding:16px}</style><h1>HEYUE V4.3 超短线筛选</h1><p>多空双向筛选 · 纯实时行情 · 至少15根完整分钟K线 · 不自动交易</p><button onclick="load()">刷新筛选</button> <a href="/health">连接状态</a><pre id="out">正在读取</pre><script>async function load(){try{let r=await fetch('/scan',{cache:'no-store'});let d=await r.json();document.getElementById('out').textContent=JSON.stringify(d,null,2)}catch(e){document.getElementById('out').textContent=String(e)}}load();setInterval(load,30000)</script></html>"""

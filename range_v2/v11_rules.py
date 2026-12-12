@@ -206,7 +206,7 @@ def initial_stop(entry,rail,touch,width,d):
     wide_buffer=max(.075*width,.0003*entry)
     wide=(min(touch,rail-.15*width) if d==1 else max(touch,rail+.15*width))-d*wide_buffer
     risk=min(s.MAXSTOP,max(base_risk,d*(entry-wide)/entry))
-    return float(entry-d*risk)
+    return float(entry*(1-d*risk))
 
 def wait_entry(a,ts,c):
     i=c['i']; d=c['d']; width=c['U']-c['L']; rail=c['U'] if d==1 else c['L']

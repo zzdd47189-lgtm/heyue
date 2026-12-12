@@ -27,7 +27,7 @@ class AdaptiveTests(unittest.TestCase):
     def test_strong_bounce_trails_completed_minute(self):
         ts=np.arange(40)*5000
         p=np.linspace(100.1,101.9,40)
-        p[24:]=101.0
+        p[24:]=100.8
         a=np.column_stack([p,p+.015,p-.015,p])
         f=np.zeros((40,7))
         c=dict(i=0,d=1,L=100.,U=102.)

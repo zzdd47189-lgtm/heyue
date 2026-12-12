@@ -1,0 +1,35 @@
+name: Range V2 round 2 recovery
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/range-v2-recover.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: range_v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: range-shard-*
+          path: range_v2/shards
+          github-token: ${{ github.token }}
+          run-id: 48950154449
+      - run: python recover_round2.py --root shards --out recovery_out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: round2-recovery-results
+          path: range_v2/recovery_out/

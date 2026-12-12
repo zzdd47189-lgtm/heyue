@@ -1,0 +1,62 @@
+name: Range V4 adaptive exits research
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/range-v4-adaptive.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: range-v4-adaptive
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        group: [0, 1, 2, 3, 4, 5]
+    defaults:
+      run:
+        working-directory: range_v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -v
+      - run: python v4_adaptive.py shard --group ${{ matrix.group }} --out v4_shard
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase2-shard-${{ matrix.group }}
+          path: |
+            range_v2/v4_shard/coverage.csv
+            range_v2/v4_shard/events.json.gz
+  evaluate:
+    needs: collect
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: range_v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: phase2-shard-*
+          path: range_v2/v4_shards
+      - run: python v4_adaptive.py merge --root v4_shards --out v4_out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v4-adaptive-results
+          path: range_v2/v4_out/

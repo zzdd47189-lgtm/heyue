@@ -5,15 +5,23 @@ import v6_rules as v
 
 class V6Tests(unittest.TestCase):
     def test_choose_even_small_edge(self):
-        p=v.probs({5:[10,50,11]},55.)
-        self.assertEqual(v.choose_side(p,55.),1)
-        self.assertAlmostEqual(p['p_up']+p['p_down']+p['p_none'],1.)
-        self.assertEqual(v.choose_side(v.probs({5:[11,50,10]},55.),55.),-1)
-    def test_calibration_does_not_see_holdout(self):
-        rows=[dict(t=v.CUT1-3600000,symbol='A',direction=55.,label=1),
-              dict(t=v.CUT1-1000,symbol='B',direction=55.,label=-1),
-              dict(t=v.CUT1+1000,symbol='C',direction=55.,label=-1)]
-        self.assertEqual(v.calibration(rows),{5:[0,0,1]})
+        self.assertEqual(v.choose_side(50.01),1)
+        self.assertEqual(v.choose_side(49.99),-1)
+        self.assertEqual(v.choose_side(50.),0)
+        p=v.direction_support(68.8)
+        self.assertAlmostEqual(p['up_support'],.688)
+        self.assertAlmostEqual(p['up_support']+p['down_support'],1.)
+
+    def test_direction_not_affected_by_future_outcomes(self):
+        def row(t,score,d,label):
+            return dict(t=t,d=d,direction=score,symbol='A',momentum=65.,rr=2.,label=label,
+                        outcomes={'reversal_only':dict(net=.001,exit_time=t+5000,reason='reversal_exit',breakout=False,post_exit_break=label)})
+        rows=[row(10000,50.1,1,-1),row(20000,49.9,-1,1),row(30000,60.,-1,-1)]
+        df,st=v.portfolio(rows,'reversal_only',True)
+        self.assertEqual(list(df.d),[1,-1])
+        for x in rows: x['label']=-x['label']
+        df2,st2=v.portfolio(rows,'reversal_only',True)
+        self.assertEqual(list(df2.d),[1,-1])
     def test_breakout_two_closed_minutes_and_no_partial(self):
         idx=np.arange(31)*60000
         p=np.full(31,101.)

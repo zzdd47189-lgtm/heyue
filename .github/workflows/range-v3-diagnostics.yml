@@ -1,0 +1,36 @@
+name: Range V3 diagnostics
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/range-v3-diagnostics.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: range_v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -v
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: range-shard-*
+          path: range_v2/shards
+          github-token: ${{ github.token }}
+          run-id: 48950154449
+      - run: python v3_diagnostics.py --root shards --out v3_out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v3-diagnostic-results
+          path: range_v2/v3_out/

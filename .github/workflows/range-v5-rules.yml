@@ -4,12 +4,14 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/range-v5-rules.yml'
+      - 'range_v2/v5_rules.py'
+      - 'range_v2/test_v5_rules.py'
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: range-v5-rules
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   collect:
     runs-on: ubuntu-latest

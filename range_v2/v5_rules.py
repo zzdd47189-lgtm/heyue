@@ -164,7 +164,7 @@ def events(b,history,symbol):
     f=s.features(b).to_numpy(); a=b[s.COLS].to_numpy(); ts=b.index.to_numpy()
     m=b.groupby(b.index//60000*60000).agg({'high':'max','low':'min','close':'last','quote':'sum','buy':'sum'})
     allm=pd.concat([history,m]); mt=allm.index.to_numpy(); mv=allm[['high','low','close']].to_numpy()
-    records=[]; counters=Counter(); cache={}; last={1:-10**20,-1:-10**20}
+    records=[]; counters=Counter(); cache={}; last={1:None,-1:None}
     for i in range(360,len(b)-MAX_HOLD-1,3):
         if not np.isfinite(f[i-9:i+1]).all(): continue
         minute=ts[i]//60000*60000; j=int(np.searchsorted(mt,minute))
@@ -179,7 +179,7 @@ def events(b,history,symbol):
         if cache[j] is None: continue
         L,U,n,ctx=cache[j]; width=U-L; p=float(a[i,3])
         for d in (1,-1):
-            if ts[i]-last[d]<60000: continue
+            if last[d] is not None and int(ts[i])-last[d]<60000: continue
             boundary=L if d==1 else U; loc=d*(p-boundary)/width
             if not -.1<=loc<=.2: continue
             touch=np.min(a[i-5:i+1,2]) if d==1 else np.max(a[i-5:i+1,1])
@@ -193,7 +193,7 @@ def events(b,history,symbol):
             stop,reason=local_stop(a,f,ts,i,c,max(p*.0001,width*.01))
             counters[reason]+=1
             if stop is None: continue
-            last[d]=ts[i]
+            last[d]=int(ts[i])
             c.update(stop); c['symbol']=symbol; c['direction_pass']=bool(ctx['direction']>=DIR_THRESHOLD if d==1 else ctx['direction']<=100-DIR_THRESHOLD)
             c.update(simulate(a,f,ts,c)); records.append(c)
     return records,counters,m

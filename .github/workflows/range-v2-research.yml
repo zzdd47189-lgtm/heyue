@@ -1,0 +1,45 @@
+name: Range V2 public data research
+on:
+  workflow_dispatch:
+    inputs:
+      start:
+        description: 'Start UTC (YYYY-MM-DD)'
+        required: true
+        default: '2026-12-01'
+      end:
+        description: 'End UTC (YYYY-MM-DD)'
+        required: true
+        default: '2026-12-10'
+      symbols:
+        description: 'Space-separated USDT perpetual symbols'
+        required: true
+        default: 'DOGEUSDT XRPUSDT SOLUSDT ADAUSDT LINKUSDT'
+permissions:
+  contents: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: range_v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -v
+      - name: Historical research only
+        env:
+          START: ${{ inputs.start }}
+          END: ${{ inputs.end }}
+          SYMBOLS: ${{ inputs.symbols }}
+        run: |
+          read -r -a symbols <<< "$SYMBOLS"
+          python research.py --start "$START" --end "$END" --symbols "${symbols[@]}" --out research_out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: research-results
+          path: range_v2/research_out/

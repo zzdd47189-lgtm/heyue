@@ -1,0 +1,63 @@
+name: Range V5 fixed rules direction and probability stops
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/range-v5-rules.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: range-v5-rules
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        group: [0, 1, 2, 3, 4, 5]
+    defaults:
+      run:
+        working-directory: range_v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -v
+      - run: python v5_rules.py shard --group ${{ matrix.group }} --out v5_shard
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v5-shard-${{ matrix.group }}
+          path: |
+            range_v2/v5_shard/coverage.csv
+            range_v2/v5_shard/events.json.gz
+            range_v2/v5_shard/counts.json
+  evaluate:
+    needs: collect
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: range_v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: v5-shard-*
+          path: range_v2/v5_shards
+      - run: python v5_rules.py merge --root v5_shards --out v5_out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v5-rules-results
+          path: range_v2/v5_out/

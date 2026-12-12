@@ -31,8 +31,11 @@ class V9Tests(unittest.TestCase):
     def test_confirmed_breakout_then_failed_breakout(self):
         a,f,ts,c=self.fixture()
         a[12:36,:4]=[99.7,99.75,99.65,99.7]
+        # Preserve the eligible next-bar entry before the simulated breakout.
+        a[12,:4]=[100.05,100.06,99.65,99.7]
         a[36:60,:4]=[100.15,100.18,100.12,100.15]
         x=v.simulate(a,f,ts,c,False)
+        self.assertIsNotNone(x['net'],x['reason'])
         self.assertTrue(x['breakout'])
         self.assertEqual(x['reason'],'failed_breakout')
         self.assertEqual(x['exit_time'],int(ts[60]))

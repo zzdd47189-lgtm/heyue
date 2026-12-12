@@ -1,8 +1,9 @@
 """V6 fixed rules research, no ML, no live orders.
-Probabilities are chronological empirical counts in predeclared score bins.
+Direction support is calculated from contemporaneous fixed indicators only.
+Historical outcomes are used solely for evaluation, never for direction selection.
 """
 import argparse,gzip,json
-from collections import Counter,defaultdict
+from collections import Counter
 from datetime import date,timedelta
 from pathlib import Path
 import numpy as np
@@ -62,30 +63,14 @@ def breakout(m,when,L,U):
         if a[j]!=0 and a[j]==a[j-1]: return int(a[j])
     return 0
 
-def scorebin(score): return min(9,max(0,int(score//10)))
+def direction_support(score):
+    # Fixed weighted indicator score, not a calibrated probability.
+    up=float(np.clip(score/100.,0.,1.))
+    return dict(up_support=up,down_support=1.-up)
 
-def calibration(rows):
-    # Count outcomes, not fit weights; one observation per symbol per 30 minutes.
-    counts=defaultdict(lambda:[0,0,0]); last={}
-    for x in sorted(rows,key=lambda a:(a['t'],a['symbol'])):
-        if x['t']+30*60000>CUT1 or x['t']<0 or x['label'] is None: continue
-        sym=x['symbol']
-        if x['t']-last.get(sym,-10**15)<30*60000: continue
-        last[sym]=x['t']; counts[scorebin(x['direction'])][x['label']+1]+=1
-    return dict(counts)
-
-def probs(counts,score):
-    # Symmetric Dirichlet(1,1,1) smoothing; sparse bins disclosed, never discard
-    # for being near 50/50. Conditional probabilities sum to 1 on breakthrough.
-    down,none,up=counts.get(scorebin(score),[0,0,0])
-    total=down+none+up; denom=total+3
-    return dict(p_up=(up+1)/denom,p_down=(down+1)/denom,p_none=(none+1)/denom,
-                p_up_given_break=(up+1)/(up+down+2),calibration_n=total)
-
-def choose_side(p,score):
-    if p['p_up']>p['p_down']: return 1
-    if p['p_down']>p['p_up']: return -1
-    return 1 if score>=50 else -1
+def choose_side(score):
+    # No minimum advantage threshold. Exactly neutral permits either candidate.
+    return 1 if score>50 else -1 if score<50 else 0
 
 def simulate(a,f,ts,c,trail=True):
     i=c['i']; j=i+1; end=j+H; d=c['d']; stop=c['stop']
@@ -189,15 +174,15 @@ def shard(group,out):
     (out/'counts.json').write_text(json.dumps(counts))
     print('V6_SHARD_COMPLETE',group,len(records),dict(counts),flush=True)
 
-def portfolio(rows,counts,mode,directional):
+def portfolio(rows,mode,directional):
     selected=[]
     for c in rows:
-        p=probs(counts,c['direction']); side=choose_side(p,c['direction'])
-        if directional and side!=c['d']: continue
+        p=direction_support(c['direction']); side=choose_side(c['direction'])
+        if directional and side not in (0,c['d']): continue
         x={k:z for k,z in c.items() if k!='outcomes'}; x.update(p); x['preferred_side']=side
         x.update(c['outcomes'][mode])
-        # Reuse V5 single-position portfolio, but rank by empirical probability edge.
-        x['direction']=50+50*(p['p_up']-p['p_down']) if directional else 50.
+        # Reuse V5 single-position portfolio; rank by contemporaneous support edge.
+        x['direction']=c['direction'] if directional else 50.
         x['direction_pass']=True; selected.append(x)
     df,st=v.portfolio(selected,directional)
     if len(df):
@@ -218,17 +203,21 @@ def merge(root,out):
     if len(cov)!=len(expected) or set(zip(cov.symbol,cov.day))!=expected: raise ValueError('missing shard records')
     ok=int((cov.status=='OK').sum())
     if ok<.80*len(expected): raise ValueError('less than 80% archive coverage; no performance summary')
-    counts=calibration(rows)
-    report=dict(scope='RESEARCH_ONLY_NO_ML',expected_files=len(expected),verified_files=ok,invalid_files=len(expected)-ok,events=len(rows),counts=dict(counters),
-                calibration={str(k):dict(down=z[0],none=z[1],up=z[2]) for k,z in counts.items()},results={})
-    for window,subset in [('new_holdout',[c for c in rows if CUT1<=c['t'] and c['t']+60*60000<CUT2]),('previously_explored',[c for c in rows if c['t']>=CUT2])]:
+    report=dict(scope='RESEARCH_ONLY_FIXED_CONTEMPORANEOUS_INDICATORS_NO_CALIBRATION',expected_files=len(expected),verified_files=ok,invalid_files=len(expected)-ok,events=len(rows),counts=dict(counters),results={})
+    # All 90 days are evaluated. Subperiods are reporting only, never used to select parameters.
+    windows=[('all_90d',rows),('sep_oct',[c for c in rows if c['t']<CUT1]),
+             ('oct_nov',[c for c in rows if CUT1<=c['t']<CUT2]),
+             ('nov_dec',[c for c in rows if c['t']>=CUT2])]
+    for window,subset in windows:
         labeled=[c for c in subset if c['label'] is not None]
         breaks=[c for c in labeled if c['label']!=0]
-        report[window+'_direction_eval']=dict(events=len(labeled),breaks=len(breaks),correct=sum(choose_side(probs(counts,c['direction']),c['direction'])==c['label'] for c in breaks),brier=float(np.mean([sum((probs(counts,c['direction'])[key]-float(c['label']==d))**2 for key,d in [('p_up',1),('p_down',-1),('p_none',0)]) for c in labeled])) if labeled else None)
+        nonneutral=[c for c in breaks if choose_side(c['direction'])!=0]
+        correct=sum(choose_side(c['direction'])==c['label'] for c in nonneutral)
+        report[window+'_direction_eval']=dict(events=len(labeled),up=sum(c['label']==1 for c in labeled),down=sum(c['label']==-1 for c in labeled),no_break=sum(c['label']==0 for c in labeled),breaks=len(breaks),nonneutral_breaks=len(nonneutral),correct=correct,accuracy=correct/len(nonneutral) if nonneutral else None)
         for mode in ('reversal_trail','reversal_only','v5_exit'):
             for directional in (True,False):
-                name=window+'_'+mode+('_prob' if directional else '_control')
-                df,st=portfolio(subset,counts,mode,directional); df.to_csv(out/(name+'.csv'),index=False); report['results'][name]=st
+                name=window+'_'+mode+('_direct' if directional else '_control')
+                df,st=portfolio(subset,mode,directional); df.to_csv(out/(name+'.csv'),index=False); report['results'][name]=st
     (out/'report.json').write_text(json.dumps(report,indent=2,allow_nan=False))
     print(json.dumps(report,indent=2,allow_nan=False),flush=True)
 

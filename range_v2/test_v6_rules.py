@@ -48,3 +48,21 @@ class V6Tests(unittest.TestCase):
         result=v.simulate(a,f,ts,c,False)
         self.assertEqual(result['reason'],'reversal_exit')
         self.assertEqual(result['exit_time'],60000)
+
+    def test_preentry_wick_cross_does_not_block_recovered_signal(self):
+        n=80; i=n-1
+        ts=np.arange(n,dtype=np.int64)*5000
+        a=np.tile([100.1,100.2,100.05,100.1,1000.,500.],(n,1))
+        f=np.zeros((n,7)); f[:,6]=.001
+        a[5,2]=99.90
+        a[10,2]=99.88
+        a[i-1,:4]=[100.1,100.2,99.60,99.70]
+        a[i,:4]=[99.70,100.06,99.70,100.05]
+        c=dict(d=1,L=100.,U=102.,n=30,p=100.05)
+        stop,reason=v.local_stop(a,f,ts,i,c,.02)
+        self.assertEqual(reason,'pass')
+        self.assertGreater(stop['stop'],99.60)
+        self.assertLess(stop['stop'],c['p'])
+        self.assertGreaterEqual(stop['rr'],v.v.MIN_RR)
+        c['p']=99.65
+        self.assertEqual(v.local_stop(a,f,ts,i,c,.02)[1],'risk')

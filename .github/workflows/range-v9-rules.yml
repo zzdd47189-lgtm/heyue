@@ -1,0 +1,65 @@
+name: Range V9 reverse signals structural stop and confirmed breakout
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/range-v9-rules.yml'
+      - 'range_v2/v9_rules.py'
+      - 'range_v2/test_v9_rules.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: range-v9-rules
+  cancel-in-progress: true
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        group: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
+    defaults:
+      run:
+        working-directory: range_v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -v
+      - run: python v9_rules.py shard --group ${{ matrix.group }} --out v9_shard
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v9-shard-${{ matrix.group }}
+          path: |
+            range_v2/v9_shard/coverage.csv
+            range_v2/v9_shard/events.json.gz
+            range_v2/v9_shard/counts.json
+  evaluate:
+    needs: collect
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: range_v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: v9-shard-*
+          path: range_v2/v9_shards
+      - run: python v9_rules.py merge --root v9_shards --out v9_out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v9-rules-results
+          path: range_v2/v9_out/

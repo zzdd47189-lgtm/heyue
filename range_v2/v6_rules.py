@@ -72,6 +72,46 @@ def choose_side(score):
     # No minimum advantage threshold. Exactly neutral permits either candidate.
     return 1 if score>50 else -1 if score<50 else 0
 
+def local_stop(a,f,ts,i,c,tick_proxy):
+    d=c['d']; L,U=c['L'],c['U']; width=U-L; boundary=L if d==1 else U
+    start=max(0,int(np.searchsorted(ts,ts[i]//60000*60000-c['n']*60000)))
+    episodes=[]; active=None
+    for k in range(start,i+1):
+        extreme=a[k,2] if d==1 else a[k,1]
+        depth=max(0.,-d*(extreme-boundary))
+        if depth>0:
+            if active is None: active=[depth,k]
+            elif depth>active[0]: active=[depth,k]
+        # End an independent excursion only after price has reentered the range.
+        if active is not None and d*(a[k,3]-boundary)>=.04*width:
+            if k<i and np.isfinite(f[k]).all():
+                episodes.append((active[0],k,v.weight_inputs(f,a,k,d,active[0],width)))
+            active=None
+    if len(episodes)<2: return None,'few_wicks'
+    x=v.weight_inputs(f,a,i,d,0,width)
+    X=np.array([e[2] for e in episodes])
+    scale=np.array([.75,.75,1.,.08])
+    ds=np.sum(v.W[:4]*((X-x)/scale)**2,axis=1)+v.W[4]*((ts[i]-np.array([ts[e[1]] for e in episodes]))/(c['n']*60000))**2
+    logw=-.5*ds; w=np.exp(logw-logw.max()); w/=w.sum()
+    # Fixed uniform mixture avoids letting one event control the estimate.
+    w=.75*w+.25/len(w)
+    ess=1/float(w@w)
+    if ess<1.5: return None,'few_effective_wicks'
+    price=c['p']; center=(L+U)/2
+    opportunity=max(0.,d*(center-price)-COST*price)
+    if opportunity<=0: return None,'no_space'
+    depths=np.array([e[0] for e in episodes])
+    opts=v.stop_candidates(depths,w,opportunity,tick_proxy)
+    depth,coverage,objective=min(opts,key=lambda z:(z[2],z[0]))
+    stop=boundary-d*depth
+    risk=d*(price-stop)
+    # A past wick crossing the proposed stop is not an entry rejection.
+    # Only the signal price and simulated execution must have valid prospective risk.
+    if risk<=0 or risk/price>s.MAXSTOP: return None,'risk'
+    rr=opportunity/(risk+COST*price)
+    if rr<v.MIN_RR: return None,'rr'
+    return dict(stop=float(stop),rr=float(rr),coverage=coverage,ess=ess,wicks=len(episodes),depth=depth,objective=objective,depths=depths.tolist(),weights=w.tolist()),'pass'
+
 def simulate(a,f,ts,c,trail=True):
     i=c['i']; j=i+1; end=j+H; d=c['d']; stop=c['stop']
     if end>len(a): return dict(net=None,reason='incomplete')
@@ -138,7 +178,7 @@ def events(b,history,symbol):
             ctx=ctxcache[j]
             if ctx is None: counts['no_context']+=1; continue
             c=dict(i=i,t=int(ts[i]+5000),d=d,L=L,U=U,n=n,p=p,momentum=score,forward=bool(forward),symbol=symbol,**ctx)
-            stop,reason=v.local_stop(a,f,ts,i,c,max(p*.0001,width*.01)); counts[reason]+=1
+            stop,reason=local_stop(a,f,ts,i,c,max(p*.0001,width*.01)); counts[reason]+=1
             if stop is None: continue
             last[d]=int(ts[i]); c.update(stop)
             c['label']=breakout(m,c['t'],L,U)

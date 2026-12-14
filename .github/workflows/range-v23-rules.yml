@@ -1,0 +1,65 @@
+name: V23 long only 16 of 20 bullish 2 percent rise
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/range-v23-rules.yml'
+      - 'range_v2/v23_rules.py'
+      - 'range_v2/test_v23_rules.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: range-v23-rules
+  cancel-in-progress: true
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        group: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]
+    defaults:
+      run:
+        working-directory: range_v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -v
+      - run: python v23_rules.py shard --group ${{ matrix.group }} --out v23_shard
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v23-shard-${{ matrix.group }}
+          path: |
+            range_v2/v23_shard/coverage.csv
+            range_v2/v23_shard/events.json.gz
+            range_v2/v23_shard/counts.json
+  evaluate:
+    needs: collect
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: range_v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: v23-shard-*
+          path: range_v2/v23_shards
+      - run: python v23_rules.py merge --root v23_shards --out v23_out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v23-rules-results
+          path: range_v2/v23_out/
